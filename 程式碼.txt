@@ -113,17 +113,33 @@ function hasDoc_(db,e,doc) {
     (row.status==='read'||(row.status==='pending'&&docHolder_(db,row.role_code,doc.recipient_company_code)?.employee_id===e.employee_id)));
 }
 function docChunk_(db,e,input) {
-  const doc=db.rows('Documents').find(row=>row.document_id===input.document);
-  need_(doc && hasDoc_(db,e,doc));
+  let fileId;
+  if (input.archive) {  // 歷史公文資料庫的檔案：只有公文管理權限可下載
+    need_(can_(db,e,'intake'));
+    fileId=archiveRows_(db).find(row=>row.archive_id===input.document)?.drive_file_id;
+    need_(fileId,'這筆歷史公文沒有附檔案。');
+  } else {
+    const doc=db.rows('Documents').find(row=>row.document_id===input.document);
+    need_(doc && hasDoc_(db,e,doc));
+    fileId=doc.drive_file_id;
+  }
   const offset=Number(input.offset);
   need_(Number.isSafeInteger(offset)&&offset>=0&&offset%CHUNK_SIZE===0,'檔案片段無效。');
-  const response=driveFetch_(DRIVE_API+'/'+encodeURIComponent(doc.drive_file_id)+'?alt=media&supportsAllDrives=true',{
+  const response=driveFetch_(DRIVE_API+'/'+encodeURIComponent(fileId)+'?alt=media&supportsAllDrives=true',{
     headers:{Range:'bytes='+offset+'-'+(offset+CHUNK_SIZE-1)}});
   const status=response.getResponseCode(), range=header_(response,'Content-Range');
   need_([200,206].includes(status) && (!offset || status===206),'無法讀取公文。');
   const data=response.getContent(), total=status===200?data.length:Number(range.split('/')[1]);
   need_(data.length<=CHUNK_SIZE && Number.isSafeInteger(total)&&total>0&&total<=50000000,'公文檔案超過可預覽範圍，請洽管理部。');
-  return {data:Utilities.base64Encode(data),next:offset+data.length,total};
+  const result={data:Utilities.base64Encode(data),next:offset+data.length,total};
+  if (!offset) {  // 第一段附上檔名與格式：前端據此決定預覽方式與下載副檔名
+    const meta=driveFetch_(DRIVE_API+'/'+encodeURIComponent(fileId)+'?fields=name,mimeType&supportsAllDrives=true');
+    if (meta.getResponseCode()===200) {
+      const info=safeJSON_(meta.getContentText(),{});
+      result.name=text_(info.name,180); result.mime=text_(info.mimeType,120);
+    }
+  }
+  return result;
 }
 function acknowledgeDoc_(db,e,input) {
   const doc=db.rows('Documents').find(row=>row.document_id===input.document);
@@ -140,6 +156,95 @@ function acknowledgeDoc_(db,e,input) {
     db.change('Documents',doc,{circulation_status:'closed',closed_at:now,updated_at:now});
   }
   return {message:'已記錄已閱。'};
+}
+// ── 歷史公文 ──────────────────────────────────────────────
+// 「公文管理 → 查閱歷史公文」：系統內已發送的公文（含傳閱紀錄）＋歷史公文資料庫（工作表 DocumentArchive）。
+// DocumentArchive 放系統上線前的舊公文：可在畫面上逐筆新增，也可以直接把舊台帳貼進工作表（欄名照 EXTRA，第一欄 archive_id 不可空白）。
+const ARCHIVE_SHEET = 'DocumentArchive';
+const DOC_CATEGORY = {labor:'勞動',safety:'職安',tax:'稅務',legal:'法務',telecom:'電信',customer:'專案',manual:'其他'};
+function archiveRows_(db) {
+  try { return db.rows(ARCHIVE_SHEET); } catch (_) { return []; }  // 尚未建立工作表時視為沒有資料
+}
+// 正式環境第一次新增時自動建立工作表（不用另外執行 initializeDesk_）
+function ensureArchive_() {
+  const spreadsheet=SpreadsheetApp.openById(config_('LEDGER_ID'));
+  if (spreadsheet.getSheetByName(ARCHIVE_SHEET)) return;
+  const columns=EXTRA[ARCHIVE_SHEET].split(' '), sheet=spreadsheet.insertSheet(ARCHIVE_SHEET);
+  sheet.getRange(1,1,1,columns.length).setValues([columns]);
+  sheet.setFrozenRows(1);
+}
+// Drive 檔案：可貼完整網址或檔案 ID
+function driveId_(value) {
+  const raw=text_(value,500);
+  if (!raw) return '';
+  const id=(/\/d\/([A-Za-z0-9_-]+)/.exec(raw)||/[?&]id=([A-Za-z0-9_-]+)/.exec(raw)||[,raw])[1];
+  need_(/^[A-Za-z0-9_-]{10,200}$/.test(id),'Drive 檔案網址或 ID 格式不正確。');
+  return id;
+}
+function historyView_(db,input) {
+  const people=index_(db.rows('Employees'),'employee_id');
+  const tasks=index_(db.rows('CirculationRecipients').filter(row=>row.status!=='superseded'),'document_id');
+  const system=db.rows('Documents').filter(row=>row.intake_status==='confirmed').map(row=>({
+    id:row.document_id,source:'system',number:row.document_no,subject:row.subject,agency:row.issuing_agency,reference:row.issuer_ref_original,
+    company:row.recipient_company_code,category:DOC_CATEGORY[row.category]||row.category||'',received:String(row.received_date||'').slice(0,10),
+    sent:row.sent_at,closed:row.closed_at,status:row.circulation_status==='closed'?'closed':'open',file:!!row.drive_file_id,
+    readers:(tasks.get(row.document_id)||[]).map(task=>({name:people.get(task.employee_id)?.[0]?.name||task.employee_id,role:task.role_code,
+      read:task.status==='read',at:task.read_at||''}))}));
+  const archived=archiveRows_(db).map(row=>({
+    id:row.archive_id,source:'archive',number:row.document_no,subject:row.subject,agency:row.issuing_agency,reference:row.issuer_ref,
+    company:row.recipient_company_code,category:DOC_CATEGORY[row.category]||row.category||'',received:String(row.received_date||'').slice(0,10),
+    status:'archive',file:!!row.drive_file_id,roles:text_(row.roles,300),notes:text_(row.notes,1000),
+    createdBy:people.get(row.created_by)?.[0]?.name||row.created_by||''}));
+  const all=[...system,...archived];
+  const years=[...new Set([day_().slice(0,4),...all.map(row=>row.received.slice(0,4)).filter(year=>/^\d{4}$/.test(year))])].sort().reverse();
+  const year=/^\d{4}$/.test(input.month||'')?input.month:'';
+  const docs=all.filter(row=>!year||row.received.startsWith(year))
+    .sort((a,b)=>b.received.localeCompare(a.received)||String(b.number).localeCompare(String(a.number)));
+  return {docs,year,years,total:all.length,categories:Object.entries(DOC_CATEGORY),positions:positions_()};
+}
+function archiveDoc_(db,e,input) {
+  need_(can_(db,e,'intake'));
+  const operation=op_(input.operation);
+  if (db.rows('AuditLog').some(row=>row.operation_id===operation&&row.actor_employee_id===e.employee_id)) return {message:'已儲存。'};
+  const received=text_(input.received,10), subject=text_(input.subject,500), agency=text_(input.agency,160), ref=text_(input.reference,160);
+  const company=text_(input.company,8), category=text_(input.category,20), number=text_(input.number,40);
+  need_(/^\d{4}-\d{2}-\d{2}$/.test(received)&&!isNaN(Date.parse(received))&&received<=day_(),'請填寫正確的收文日期（不可晚於今天）。');
+  need_(subject&&agency,'請填寫發文機關與主旨。');
+  need_(!company||['SM','SD','SH'].includes(company),'受文子公司不正確。');
+  need_(!category||Object.hasOwn(DOC_CATEGORY,category),'公文類別不正確。');
+  const normalized=normalizeRef_(ref);
+  if (normalized) {
+    need_(!db.rows('Documents').some(row=>row.issuer_ref_normalized===normalized&&row.intake_status!=='duplicate')&&
+      !archiveRows_(db).some(row=>normalizeRef_(row.issuer_ref)===normalized),'這個發文字號已登記。');
+  }
+  if (number) need_(![...db.rows('Documents').map(row=>row.document_no),...archiveRows_(db).map(row=>row.document_no)]
+    .some(value=>value&&String(value).toUpperCase()===number.toUpperCase()),'這個收文編號已存在。');
+  const upload=input.attachment?archiveUpload_(db,e,input.attachment):null;
+  ensureArchive_();
+  const row={archive_id:id_(),document_no:number,received_date:received,issuing_agency:agency,issuer_ref:ref,subject,
+    recipient_company_code:company,category,roles:text_(input.roles,300),drive_file_id:upload?upload.drive_file_id:driveId_(input.file),notes:text_(input.notes,1000),
+    created_by:e.employee_id,created_at:iso_()};
+  db.add(ARCHIVE_SHEET,row);
+  if (upload) db.change('Attachments',upload,{status:'archived'});
+  audit_(db,e.employee_id,operation,'archived','document',row.archive_id,{},{number,subject});
+  return {message:'已加入歷史公文資料庫。'};
+}
+// 用「附件上傳」流程傳好的檔案（Attachments 狀態 ready）；歸檔後改成 archived，排程就不會當成暫存檔清掉
+function archiveUpload_(db,e,id) {
+  return attachmentRows_(db,e,[op_(id)],0)[0];
+}
+// 歷史公文補上（或更換）原始檔案
+function archiveFile_(db,e,input) {
+  need_(can_(db,e,'intake'));
+  const operation=op_(input.operation);
+  if (db.rows('AuditLog').some(row=>row.operation_id===operation&&row.actor_employee_id===e.employee_id)) return {message:'已儲存。'};
+  const row=archiveRows_(db).find(entry=>entry.archive_id===input.document);
+  need_(row,'找不到這筆歷史公文。');
+  const upload=archiveUpload_(db,e,input.attachment), before=row.drive_file_id;
+  db.change(ARCHIVE_SHEET,row,{drive_file_id:upload.drive_file_id});
+  db.change('Attachments',upload,{status:'archived'});
+  audit_(db,e.employee_id,operation,'archive_file','document',row.archive_id,{file:before},{file:upload.drive_file_id});
+  return {message:before?'已更換原始檔案。':'已上傳原始檔案。'};
 }
 
 // Files.gs
@@ -979,6 +1084,12 @@ function workdays_(db,start,end) {
   for (let date=day_(span_(start,1)); date<=end; date=day_(span_(date,1))) if (workday_(db,date)) count++;
   return count;
 }
+// 回傳 date 當天或之前最近的工作日（最多往前找 30 天）；用於截止日遇假日時提前通知。
+function lastWorkday_(db,date) {
+  let day=date;
+  for (let i=0;i<30&&!workday_(db,day);i++) day=day_(span_(day,-1));
+  return day;
+}
 function dateValue_(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !isNaN(+span_(value,0)) && day_(span_(value,0))===value;
 }
@@ -1354,13 +1465,16 @@ function doReminders_() {
         else console.warn('公文 '+doc.document_no+' 的職務「'+task.role_code+'」沒有唯一的在職承接人，無法發送提醒。');
       }
       if (business && doc.due_at) {
-        const due=day_(new Date(doc.due_at)), before=day_(span_(due,-3));
+        // 截止日遇假日：未讀名單改在截止日前最近的工作日交給管理部（期限本身仍是第 14 天 23:59）。
+        const due=day_(new Date(doc.due_at)), notifyDay=lastWorkday_(db,due);
+        const threeDays=day_(span_(due,-3)), before=threeDays<notifyDay?threeDays:notifyDay;
         if (today>=before&&today<due) for (const id of recipients) {
           const employee=db.rows('Employees').find(e=>e.employee_id===id);
           queue_(db,employee,'document_due',doc.document_id+':'+due,{type:'text',text:'有公文即將到期，請查看待閱清單。\n'+viewURL_('documents')});
         }
-        if (today>=due && docTasks.length) for (const employee of intakeStaff) {
-          queue_(db,employee,'document_escalation',doc.document_id+':'+due,{type:'text',text:'有公文已到截止日且仍待閱。\n'+
+        if (today>=notifyDay && docTasks.length) for (const employee of intakeStaff) {
+          const head=today>=due?'有公文已到截止日且仍待閱。':'有公文將於 '+due+' 23:59 截止（截止日為假日，提前通知），仍待閱。';
+          queue_(db,employee,'document_escalation',doc.document_id+':'+due,{type:'text',text:head+'\n'+
             doc.document_no+' '+doc.subject+'\n未讀：'+unread.join('、')+'\n'+viewURL_('intake')});
         }
       }
@@ -1514,11 +1628,13 @@ const NAV = [
 const VIEWS = Object.fromEntries([...NAV, ['tickets', '我的工單'], ['department', '部門工單'],
   ['contracts', '合約資訊'], ['approvals', '待核准清單'], ['overview', '營運總覽'],
   ['stats', '各部門工單統計'], ['overdue', '逾期摘要'], ['progress', '公文傳閱進度'],
-  ['monthly', '月報摘要'], ['office', '工單處理'], ['intake', '公文管理'], ['admin', '員工與權限管理']]);
+  ['monthly', '月報摘要'], ['office', '工單處理'], ['intake', '公文管理'], ['docHistory', '歷史公文'], ['admin', '員工與權限管理']]);
 const EXTRA = {
   BindingCodes: 'employee_id digest expires used_at',
   BindingAttempts: 'key window count',
   Attachments: 'attachment_id employee_id ticket_id filename mime bytes upload_url status drive_file_id created_at',
+  // 歷史公文資料庫（系統上線前的舊公文；見 Documents.gs 的 historyView_）
+  DocumentArchive: 'archive_id document_no received_date issuing_agency issuer_ref subject recipient_company_code category roles drive_file_id notes created_by created_at',
 };
 // 既有工作表之後新增的欄位：initializeDesk_ 會把缺少的欄名補在最右邊，不動原有資料
 const ADDED_COLUMNS = {
@@ -1725,6 +1841,7 @@ function visible_(db,e,view) {
   if (!Object.hasOwn(VIEWS,view)) return false;
   if (ALWAYS_VIEWS.includes(view)) return true;
   if (view==='admin') return role_(e)==='admin';
+  if (view==='docHistory') return can_(db,e,'intake');  // 歷史公文跟著「公文管理」權限
   if (['department','approvals'].includes(view)) return can_(db,e,view)&&!!e.department_id;
   return can_(db,e,view);
 }
@@ -1848,6 +1965,7 @@ function viewData_(db,e,input) {
   if (view==='handbook') return Object.assign(response,handbookView_(db,e));
   if (view==='documents') return Object.assign(response,documentsView_(db,e,input));
   if (view==='intake') return Object.assign(response,intakeView_(db));
+  if (view==='docHistory') return Object.assign(response,historyView_(db,input));
   if (view==='admin') return Object.assign(response,adminView_(db,input));
   if (view==='repair') response.repair={deviceTypes:REPAIR_DEVICE_TYPES,otherType:REPAIR_OTHER_TYPE};
   return response;
@@ -1900,6 +2018,8 @@ function desk(token,input) {
     else if (action==='admin') result=admin_(db,e,input);
     else if (action==='docConfirm') result=confirmDoc_(db,e,input);
     else if (action==='docRead') result=acknowledgeDoc_(db,e,input);
+    else if (action==='docArchive') result=archiveDoc_(db,e,input);
+    else if (action==='docArchiveFile') result=archiveFile_(db,e,input);
     else fail_('未知操作。');
     db.commit();
     return result;
@@ -2274,6 +2394,17 @@ const DEPLOYMENT_HTML = [
   "    html.touch-menu button.tab{flex:none;justify-content:flex-start;padding:.75rem .85rem;font-size:.98rem}",
   "    html.touch-menu .tabs .tab-home{display:none}",
   "    html.touch-menu .tabs nav{left:max(.75rem,calc(50% - 454px));right:max(.75rem,calc(50% - 454px))}",
+  "    /* 公文檢視視窗 */",
+  "    .viewer{position:fixed;inset:0;z-index:90;background:rgba(10,25,40,.62);display:flex;justify-content:center;padding:2.5vh 2vw}",
+  "    .viewer-panel{background:#fff;border-radius:14px;width:min(980px,100%);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.3)}",
+  "    .viewer-bar{display:flex;align-items:center;gap:.5rem;padding:.6rem .9rem;border-bottom:1px solid var(--line)}",
+  "    .viewer-bar b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}",
+  "    .viewer-bar button{flex:none}",
+  "    .viewer-body{flex:1;overflow:auto;background:#e9eef3;padding:12px;text-align:center;-webkit-overflow-scrolling:touch}",
+  "    .viewer-page{display:block;width:100%;height:auto;margin:0 auto 12px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.18)}",
+  "    .viewer-body img{max-width:100%;height:auto;background:#fff}",
+  "    .viewer-frame{width:100%;height:100%;min-height:72vh;border:0;background:#fff}",
+  "    @media (max-width:700px){.viewer{padding:0}.viewer-panel{border-radius:0}.viewer-body{padding:6px}}",
   "  </style>",
   "  <script>",
   "    // 判斷是否為手機／平板（直向、橫向都用收合式選單）：",
@@ -2341,6 +2472,8 @@ const DEPLOYMENT_HTML = [
   "      check:'M20 6L9 17l-5-5',",
   "      camera:'M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z|M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',",
   "      left:'M15 18l-6-6 6-6',",
+  "      eye:'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z|M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',",
+  "      docHistory:'M21 8v13H3V8|M1 3h22v5H1z|M10 12h4',",
   "    };",
   "    function icon(name,parent) {",
   "      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');",
@@ -2451,7 +2584,7 @@ const DEPLOYMENT_HTML = [
   "    const DESC={tickets:'查看申請進度、補件',assets:'固定資產異動、電信線路',documents:'待閱公文與截止日',handbook:'查詢內勤規定',",
   "      department:'本部門所有工單',contracts:'合約期間與金額',approvals:'等待主管核准的申請',overview:'工單與公文整體概況',",
   "      stats:'各部門申請數量',overdue:'超過兩個工作天未處理',progress:'公文傳閱狀況',monthly:'每月申請類型統計',",
-  "      office:'指派、核准、結案',intake:'確認收文並發送傳閱',admin:'綁定碼、角色與權限',repair:'設備故障報修',supplies:'申請辦公備品'};",
+  "      office:'指派、核准、結案',intake:'確認收文並發送傳閱',docHistory:'查閱歷年公文與傳閱紀錄',admin:'綁定碼、角色與權限',repair:'設備故障報修',supplies:'申請辦公備品'};",
   "    let navKeys=['handbook','repair','supplies','assets','home','documents'];",
   "    icon('chat',document.querySelector('#brandMark'));",
   "    function greet(name,employeeId) {",
@@ -2537,6 +2670,7 @@ const DEPLOYMENT_HTML = [
   "      else if (data.summary) summary(data);",
   "      else if (view==='documents') documents(data);",
   "      else if (view==='intake') intake(data);",
+  "      else if (view==='docHistory') docHistory(data);",
   "      else if (view==='admin') admin(data);",
   "    }",
   "",
@@ -2923,16 +3057,102 @@ const DEPLOYMENT_HTML = [
   "      const url=URL.createObjectURL(blob), link=anchor(document.body,name,url,true);",
   "      link.download=name;link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);",
   "    }",
-  "    async function download(id, name) {",
-  "      const parts=[];let offset=0;",
-  "      report('準備 PDF 中…');",
+  "    // 讀取公文檔案（新公文：Documents；舊公文：archive=true 讀歷史公文資料庫）。最近開過的 3 份留在記憶體，檢視後下載不用重抓",
+  "    const docCache=new Map();",
+  "    async function fetchDoc(id,archive=false) {",
+  "      const key=(archive?'a:':'d:')+id;",
+  "      if (docCache.has(key)) return docCache.get(key);",
+  "      const parts=[];let offset=0, meta={};",
+  "      report('讀取檔案中…');",
   "      while (true) {",
-  "        const reply=await rpc('docChunk',{document:id,offset});",
+  "        const reply=await rpc('docChunk',{document:id,offset,archive});",
+  "        if (!offset) meta={name:reply.name||'',mime:reply.mime||''};",
   "        parts.push(Uint8Array.from(atob(reply.data),character=>character.charCodeAt(0)));",
   "        offset=reply.next;",
   "        if (offset>=reply.total) break;",
+  "        report('讀取檔案 '+Math.floor(offset*100/reply.total)+'%…');",
   "      }",
-  "      downloadBlob(new Blob(parts,{type:'application/pdf'}),name+'.pdf');report('PDF 已準備完成。');",
+  "      // 依檔案開頭判斷格式（不只相信副檔名）",
+  "      const hex=[...parts[0].subarray(0,12)].map(b=>b.toString(16).padStart(2,'0')).join('');",
+  "      const sniff=hex.startsWith('25504446')?['pdf','pdf','application/pdf']:hex.startsWith('ffd8ff')?['image','jpg','image/jpeg']:",
+  "        hex.startsWith('89504e47')?['image','png','image/png']:/^52494646.{8}57454250/.test(hex)?['image','webp','image/webp']:null;",
+  "      const nameExt=/\\.([a-z0-9]{1,5})$/i.exec(meta.name)?.[1]?.toLowerCase();",
+  "      const [kind,ext,mime]=sniff||['other',nameExt||'bin',meta.mime||'application/octet-stream'];",
+  "      const file={blob:new Blob(parts,{type:mime}),kind,ext};",
+  "      docCache.set(key,file);",
+  "      if (docCache.size>3) docCache.delete(docCache.keys().next().value);",
+  "      report('');",
+  "      return file;",
+  "    }",
+  "    // 名稱本身已有副檔名（例如收文檔名 xxx.pdf）時先去掉，避免下載成 xxx.pdf.pdf",
+  "    const safeName=name=>String(name||'公文').replace(/\\.(pdf|jpe?g|png|webp|docx?)$/i,'').replace(/[\\\\/:*?\"<>|]/g,'_');",
+  "    async function download(id,name,archive=false) {",
+  "      const file=await fetchDoc(id,archive);",
+  "      downloadBlob(file.blob,safeName(name)+'.'+file.ext);report('檔案已準備完成。');",
+  "    }",
+  "    // PDF 用 PDF.js 逐頁畫成圖片（手機、LINE 內建瀏覽器也看得到）；載入失敗時改用瀏覽器內建的 PDF 檢視器",
+  "    const PDFJS='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';",
+  "    let pdfLoader=null;",
+  "    function loadPdfJs() {",
+  "      if (!pdfLoader) pdfLoader=new Promise((resolve,reject)=>{",
+  "        const script=document.createElement('script');script.src=PDFJS+'pdf.min.js';",
+  "        script.onload=()=>{",
+  "          if (!window.pdfjsLib) return reject(new Error('PDF.js'));",
+  "          window.pdfjsLib.GlobalWorkerOptions.workerSrc=PDFJS+'pdf.worker.min.js';resolve(window.pdfjsLib);",
+  "        };",
+  "        script.onerror=()=>{pdfLoader=null;reject(new Error('PDF.js'));};",
+  "        document.head.append(script);",
+  "      });",
+  "      return pdfLoader;",
+  "    }",
+  "    let viewer=null;",
+  "    function closeViewer() {",
+  "      if (!viewer) return;",
+  "      viewer.alive=false;viewer.shade.remove();URL.revokeObjectURL(viewer.url);viewer=null;",
+  "      document.body.style.overflow='';",
+  "    }",
+  "    document.addEventListener('keydown',event=>{if (event.key==='Escape') closeViewer();});",
+  "    async function viewDoc(id,name,archive=false) {",
+  "      const file=await fetchDoc(id,archive);",
+  "      closeViewer();",
+  "      const shade=el('div','viewer',undefined,document.body);",
+  "      shade.setAttribute('role','dialog');shade.setAttribute('aria-modal','true');shade.setAttribute('aria-label',name);",
+  "      const panel=el('div','viewer-panel',undefined,shade), bar=el('div','viewer-bar',undefined,panel);",
+  "      node('b',name,bar);",
+  "      button(bar,'下載',()=>{downloadBlob(file.blob,safeName(name)+'.'+file.ext);report('檔案已準備完成。');},'ghost').prepend(icon('download'));",
+  "      const close=button(bar,'關閉',async()=>closeViewer(),'secondary');",
+  "      const body=el('div','viewer-body',undefined,panel);",
+  "      const state={shade,url:URL.createObjectURL(file.blob),alive:true};viewer=state;",
+  "      document.body.style.overflow='hidden';",
+  "      shade.addEventListener('click',event=>{if (event.target===shade) closeViewer();});",
+  "      close.focus();",
+  "      if (file.kind==='image') {const img=node('img',undefined,body);img.src=state.url;img.alt=name;return;}",
+  "      if (file.kind!=='pdf') {empty(body,'這個檔案格式（.'+file.ext+'）無法在網頁上預覽，請按「下載」開啟。','documents');return;}",
+  "      const note=el('p','muted small','載入預覽中…',body);",
+  "      try {",
+  "        const lib=await loadPdfJs();",
+  "        const pdf=await lib.getDocument({data:new Uint8Array(await file.blob.arrayBuffer())}).promise;",
+  "        note.textContent='共 '+pdf.numPages+' 頁';",
+  "        for (let n=1;n<=pdf.numPages&&state.alive;n++) {",
+  "          const pdfPage=await pdf.getPage(n), base=pdfPage.getViewport({scale:1});",
+  "          const width=Math.min(Math.max(body.clientWidth-24,300)*(window.devicePixelRatio||1),2400);",
+  "          const viewport=pdfPage.getViewport({scale:width/base.width});",
+  "          const canvas=el('canvas','viewer-page',undefined,body);canvas.width=viewport.width;canvas.height=viewport.height;",
+  "          canvas.setAttribute('aria-label','第 '+n+' 頁');",
+  "          await pdfPage.render({canvasContext:canvas.getContext('2d'),viewport}).promise;",
+  "        }",
+  "        pdf.destroy();",
+  "      } catch (_) {",
+  "        if (!state.alive) return;",
+  "        body.replaceChildren();",
+  "        const frame=el('iframe','viewer-frame',undefined,body);frame.src=state.url;frame.title=name;",
+  "        el('p','muted small','若畫面空白，請按「下載」開啟。',body);",
+  "      }",
+  "    }",
+  "    // 公文卡片上的「檢視」「下載」按鈕",
+  "    function docButtons(parent,id,name,archive=false,style='ghost') {",
+  "      button(parent,'檢視',()=>viewDoc(id,name,archive),style).prepend(icon('eye'));",
+  "      button(parent,'下載',()=>download(id,name,archive),'ghost').prepend(icon('download'));",
   "    }",
   "    function documents(data) {",
   "      const pending=data.docs.filter(doc=>doc.status==='待閱').length;",
@@ -2966,7 +3186,7 @@ const DEPLOYMENT_HTML = [
   "          badge(meta,left<0?'已逾期':left===0?'今天到期':'剩 '+left+' 天',left<=1?'danger':left<=3?'warn':'info');",
   "        }",
   "        const actions=el('div','actions',undefined,card);",
-  "        const dl=button(actions,'下載 PDF',()=>download(doc.id,doc.number),doc.status==='待閱'?true:'ghost');dl.prepend(icon('download'));",
+  "        docButtons(actions,doc.id,doc.number||doc.subject,false,doc.status==='待閱'?true:'ghost');",
   "        if (doc.status==='待閱') {",
   "          const read=button(actions,'標記已閱',async()=>{",
   "            const result=await rpc('docRead',{document:doc.id});await load(data.view,data.month);report(result.message);",
@@ -2978,7 +3198,10 @@ const DEPLOYMENT_HTML = [
   "    const INTAKE={pending:['待確認','warn'],duplicate:['字號重複','danger'],confirmed:['已發送','ok']};",
   "    function intake(data) {",
   "      const todo=data.docs.filter(doc=>['pending','duplicate'].includes(doc.status)).length;",
-  "      el('div','callout '+(todo?'warn':''),todo?'有 '+todo+' 份公文等待確認。':'所有公文都已處理完成。',page);",
+  "      const bar=el('div','filters',undefined,page);",
+  "      el('div','callout '+(todo?'warn':''),todo?'有 '+todo+' 份公文等待確認。':'所有公文都已處理完成。',bar).style.margin='0';",
+  "      el('span','spacer',undefined,bar);",
+  "      button(bar,'查閱歷史公文',()=>load('docHistory'),'secondary').prepend(icon('docHistory'));",
   "      for (const doc of data.docs) {",
   "        const card=el('article','card',undefined,page);",
   "        const head=el('div','card-head',undefined,card);",
@@ -2993,7 +3216,7 @@ const DEPLOYMENT_HTML = [
   "        if (doc.circulation==='open' && doc.unread?.length) el('div','callout '+(Date.parse(doc.due)<Date.now()?'warn':'info'),'未讀：'+doc.unread.map(u=>u.name+'（'+u.role+'）').join('、'),card);",
   "        if (doc.reason) el('div','callout warn',doc.reason,card);",
   "        const actions=el('div','actions',undefined,card);actions.style.marginTop='.3rem';",
-  "        const dl=button(actions,'下載原始公文',()=>download(doc.id,doc.number||'公文'),'ghost');dl.prepend(icon('download'));",
+  "        docButtons(actions,doc.id,doc.number||doc.name||'公文');",
   "        if (!['pending','duplicate'].includes(doc.status)) continue;",
   "        const form=el('form','action-box',undefined,card);",
   "        const grid=el('div','form-grid',undefined,form);",
@@ -3018,6 +3241,141 @@ const DEPLOYMENT_HTML = [
   "          const result=await rpc('docConfirm',{...values,roles,operation,document:doc.id});await load(data.view);report(result.message);",
   "        },formActions);",
   "      }",
+  "    }",
+  "",
+  "    /* ---------- 歷史公文 ---------- */",
+  "    // 系統內已發送的公文（含傳閱紀錄）＋歷史公文資料庫（舊公文）。年度切換向後端重抓，關鍵字／子公司／狀態在前端篩選",
+  "    const HISTORY_STATUS={open:['傳閱中','info'],closed:['傳閱已結束','ok'],archive:['舊公文','gray']};",
+  "    const COMPANY_NAMES={SM:'SM 森川管理顧問',SD:'SD 森川數位',SH:'SH 森川人力'};",
+  "    function docHistory(data) {",
+  "      historyYear=data.year;",
+  "      const top=el('div','filters',undefined,page);",
+  "      button(top,'返回公文管理',()=>load('intake'),'ghost').prepend(icon('left'));",
+  "      el('span','spacer',undefined,top);",
+  "      el('span','muted small','資料庫共 '+data.total+' 筆',top);",
+  "      archiveForm(data);",
+  "      // 篩選列",
+  "      const box=el('div','card',undefined,page);",
+  "      const grid=el('div','form-grid',undefined,box);",
+  "      const year=field(grid,'收文年度','year',{options:[['','全部年度'],...data.years.map(y=>[y,y+' 年（民國 '+(y-1911)+' 年）'])],value:data.year});",
+  "      year.addEventListener('change',()=>load('docHistory',year.value,true));",
+  "      const company=field(grid,'受文子公司','company',{options:[['','全部'],...Object.entries(COMPANY_NAMES)]});",
+  "      const keyword=field(grid,'關鍵字','keyword',{placeholder:'主旨、發文機關、字號、收文編號、傳閱人',wide:true});",
+  "      keyword.type='search';",
+  "      const chips=el('div','filters',undefined,box);chips.style.margin='0';",
+  "      let status='';",
+  "      for (const [key,label] of [['','全部'],['open','傳閱中'],['closed','傳閱已結束'],['archive','舊公文']]) {",
+  "        const chip=el('button','filter',label,chips);chip.type='button';chip.setAttribute('aria-pressed',String(key===status));",
+  "        chip.addEventListener('click',()=>{",
+  "          for (const other of chips.querySelectorAll('.filter')) other.setAttribute('aria-pressed','false');",
+  "          chip.setAttribute('aria-pressed','true');status=key;apply();",
+  "        });",
+  "      }",
+  "      const count=el('p','muted small','',page);",
+  "      const cards=data.docs.map(doc=>[historyCard(doc),doc]);",
+  "      const none=empty(page,'找不到符合條件的公文。','search');",
+  "      function apply() {",
+  "        const words=keyword.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);",
+  "        let shown=0;",
+  "        for (const [card,doc] of cards) {",
+  "          const text=[doc.number,doc.subject,doc.agency,doc.reference,doc.category,doc.notes,doc.roles,...(doc.readers||[]).flatMap(r=>[r.name,r.role])].join(' ').toLowerCase();",
+  "          card.hidden=!((!status||doc.status===status)&&(!company.value||doc.company===company.value)&&words.every(w=>text.includes(w)));",
+  "          if (!card.hidden) shown++;",
+  "        }",
+  "        count.textContent=(data.year?data.year+' 年':'全部年度')+'・顯示 '+shown+' / '+cards.length+' 筆';",
+  "        none.hidden=shown>0;",
+  "      }",
+  "      keyword.addEventListener('input',apply);company.addEventListener('change',apply);",
+  "      apply();",
+  "    }",
+  "    function historyCard(doc) {",
+  "      const card=el('article','card',undefined,page);",
+  "      const head=el('div','card-head',undefined,card);",
+  "      const title=node('div',undefined,head);",
+  "      if (doc.number) el('div','mono',doc.number,title);",
+  "      node('h2',doc.subject||'（無主旨）',title);",
+  "      const [label,cls]=HISTORY_STATUS[doc.status]||[doc.status,'gray'];badge(head,label,cls);",
+  "      const meta=el('div','meta',undefined,card);",
+  "      metaItem(meta,'clock','收文 '+doc.received);",
+  "      metaItem(meta,'department',doc.agency);",
+  "      metaItem(meta,'contracts',doc.reference);",
+  "      metaItem(meta,'assets',COMPANY_NAMES[doc.company]||doc.company);",
+  "      metaItem(meta,'documents',doc.category&&'類別：'+doc.category);",
+  "      if (doc.closed) metaItem(meta,'check','結束 '+when(doc.closed));",
+  "      const detail=el('details','more',undefined,card);",
+  "      if (doc.source==='system') {",
+  "        node('summary','傳閱紀錄（'+doc.readers.filter(r=>r.read).length+' / '+doc.readers.length+' 已閱）',detail);",
+  "        const ul=node('ul',undefined,detail);ul.style.margin='.4rem 0';ul.style.paddingLeft='1.2rem';",
+  "        for (const r of doc.readers) node('li',r.name+'（'+r.role+'）・'+(r.read?'已閱 '+when(r.at):'未閱'),ul);",
+  "        if (doc.sent) el('p','muted small','發送 '+when(doc.sent),detail);",
+  "      } else {",
+  "        node('summary','備註與登錄資訊',detail);",
+  "        if (doc.roles) el('p','small','傳閱：'+doc.roles,detail);",
+  "        if (doc.notes) el('p','small',doc.notes,detail);",
+  "        el('p','muted small','登錄人：'+(doc.createdBy||'—'),detail);",
+  "      }",
+  "      const actions=el('div','actions',undefined,card);actions.style.marginTop='.3rem';",
+  "      const name=doc.number||doc.received+'-公文', archive=doc.source==='archive';",
+  "      if (doc.file) docButtons(actions,doc.id,name,archive);",
+  "      else el('span','muted small','尚未附原始檔案',actions);",
+  "      // 舊公文可補上或更換原始檔案",
+  "      if (archive) {",
+  "        const input=node('input',undefined,actions);input.type='file';input.accept=ARCHIVE_ACCEPT;input.hidden=true;",
+  "        button(actions,doc.file?'更換檔案':'上傳原始檔案',async()=>input.click(),doc.file?'ghost':'secondary').prepend(icon('clip'));",
+  "        input.addEventListener('change',async()=>{",
+  "          const file=input.files[0];input.value='';",
+  "          if (!file) return;",
+  "          try {",
+  "            const attachment=await uploadOne(file);",
+  "            const result=await rpc('docArchiveFile',{document:doc.id,attachment,operation:uuid()});",
+  "            docCache.delete('a:'+doc.id);",
+  "            await load('docHistory',historyYear,true);report(result.message);",
+  "          } catch (error) {report(error.message||String(error),true);}",
+  "        });",
+  "      }",
+  "      return card;",
+  "    }",
+  "    // 舊公文可上傳的格式：PDF、圖片可直接檢視；Word 只能下載",
+  "    const ARCHIVE_ACCEPT='.pdf,.jpg,.jpeg,.png,.webp,.doc,.docx';",
+  "    let historyYear='';",
+  "    // 上傳單一檔案（沿用附件上傳流程），回傳附件編號",
+  "    async function uploadOne(file) {",
+  "      if (!ARCHIVE_ACCEPT.split(',').some(ext=>file.name.toLowerCase().endsWith(ext))) throw new Error('請選擇 PDF、圖片或 Word 檔。');",
+  "      if (!file.size||file.size>20000000) throw new Error('檔案是空的或超過 20 MB。');",
+  "      const id=uuid(), size=1024*1024;",
+  "      let progress=await rpc('fileStart',{id,name:file.name,bytes:file.size});",
+  "      while (!progress.done) {",
+  "        const offset=progress.offset||0;",
+  "        report('上傳 '+file.name+' '+Math.floor(offset*100/file.size)+'%…');",
+  "        progress=await rpc('fileChunk',{id,offset,data:b64(new Uint8Array(await file.slice(offset,offset+size).arrayBuffer()))});",
+  "        if (!progress.done&&progress.offset<=offset) throw new Error('上傳未前進，請重試。');",
+  "      }",
+  "      return id;",
+  "    }",
+  "    // 新增一筆舊公文到歷史公文資料庫",
+  "    function archiveForm(data) {",
+  "      const box=el('details','card more',undefined,page);box.style.marginTop='0';",
+  "      node('summary','新增歷史公文到資料庫（系統上線前的舊公文）',box);",
+  "      el('p','muted small','大量舊資料也可以直接貼進台帳試算表的「DocumentArchive」工作表（第一欄 archive_id 需填唯一值）。',box);",
+  "      const form=node('form',undefined,box), grid=el('div','form-grid',undefined,form);",
+  "      field(grid,'收文日期','received',{type:'date',required:true});",
+  "      field(grid,'收文編號','number',{placeholder:'例如 SM-113-0012（可空白）'});",
+  "      field(grid,'發文機關','agency',{required:true});",
+  "      field(grid,'發文字號','reference');",
+  "      field(grid,'主旨','subject',{required:true,wide:true});",
+  "      field(grid,'受文子公司','company',{options:[['','未指定'],...Object.entries(COMPANY_NAMES)]});",
+  "      field(grid,'公文類別','category',{options:[['','未指定'],...data.categories]});",
+  "      field(grid,'傳閱對象','roles',{placeholder:'例如 財會部主管、總經理',wide:true});",
+  "      const picker=attachmentPicker(grid,{title:'上傳原始檔案',note:'PDF、圖片可直接在網頁檢視；Word 檔只能下載。單檔 20 MB',max:1,accept:ARCHIVE_ACCEPT});",
+  "      field(grid,'或填 Google Drive 網址／檔案 ID（已放在 Drive 的檔案）','file',{placeholder:'https://drive.google.com/file/d/…',wide:true});",
+  "      field(grid,'備註','notes',{type:'textarea',wide:true});",
+  "      let operation=uuid();",
+  "      submit(form,'加入資料庫',async values=>{",
+  "        const [attachment]=await picker.all();",
+  "        const result=await rpc('docArchive',{...values,attachment,operation});",
+  "        operation=uuid();",
+  "        await load('docHistory',data.year,true);report(result.message);",
+  "      });",
   "    }",
   "",
   "    /* ---------- 員工與權限 ---------- */",
